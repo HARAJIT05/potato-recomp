@@ -55,7 +55,7 @@ const RED: [u8; 3] = [242, 76, 66];
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PANEL").is_some_and(|v| v == "1"))
 }
 
 /// Whether it is shown now.
@@ -295,7 +295,9 @@ fn cpu_name() -> &'static str {
         {
             let mut raw = [0u8; 48];
             for (i, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
-                let r = std::arch::x86_64::__cpuid(leaf);
+                // SAFETY: CPUID is available on every x86_64 CPU.
+                #[allow(unused_unsafe)]
+                let r = unsafe { std::arch::x86_64::__cpuid(leaf) };
                 raw[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
                 raw[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
                 raw[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());
@@ -421,7 +423,7 @@ const COUNTERS: usize = 11;
 
 impl Counters {
     fn now() -> Counters {
-        use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
+        use super::{CARD_CLOCK_US, COPY_BACK, PANEL_IDLE_US, PREPARING};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let record_ns = crate::copystat::peek(crate::copystat::C::RecordNs);
@@ -429,7 +431,7 @@ impl Counters {
         let record_ns = 0;
         Counters([
             super::worked(),
-            get(&CARD_CLOCK_US[0]),
+            get(&PANEL_IDLE_US),
             get(&CARD_CLOCK_US[1]),
             get(&CARD_CLOCK_US[2]),
             get(&PREPARING[3]),
@@ -807,15 +809,18 @@ impl Panel {
         };
 
         let private = process_private_bytes();
-        let [local, shared] = host.sample_video_memory();
+        let vm = host.video_memory();
+        let vram_local = vm.map(|[budget, used, ..]| (used, budget));
+        let vram_shared = vm.map(|[_, _, _, shared]| shared);
         let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
         let filled_tex = crate::resource::KINDS[1].load(Ordering::Relaxed);
         let rt_bytes = all_tex.saturating_sub(filled_tex);
-        let pool_bytes = crate::pool::memory()[0] << 20;
-        let tex_bytes = filled_tex.max(pool_bytes) + crate::tiles::given_total();
-        let [buf_bytes, bvh_bytes] = crate::shadow::vram_breakdown();
+        let pool_bytes = crate::pool::block_mib()[0] << 20;
+        let tex_bytes = filled_tex.max(pool_bytes);
+        let buf_bytes = crate::shadow::live_span_bytes() + crate::shadow::card_before_bytes();
+        let bvh_bytes = 0u64;
         let known = rt_bytes + tex_bytes + buf_bytes + bvh_bytes;
-        let other = local.map(|s| s.CurrentUsage.saturating_sub(known));
+        let other = vram_local.map(|(used, _)| used.saturating_sub(known));
         let (sys_used, sys_total, sys_commit, _) = system_memory();
         let (gpu_name, dedicated) = gpu_info(host);
 
@@ -832,9 +837,9 @@ impl Panel {
             width: self.last_size.0,
             height: self.last_size.1,
             gpu_name,
-            vram_local: local.map(|s| (s.CurrentUsage, s.Budget)),
+            vram_local,
             vram_dedicated: dedicated,
-            vram_shared: shared.map(|s| s.CurrentUsage),
+            vram_shared,
             vram_rt_gb: gib(rt_bytes),
             vram_tex_gb: gib(tex_bytes),
             vram_buf_gb: gib(buf_bytes),

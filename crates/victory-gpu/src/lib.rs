@@ -17,12 +17,6 @@
 
 #[cfg(windows)]
 mod ambient;
-#[cfg(windows)]
-mod lightprobe;
-#[cfg(windows)]
-mod texlate;
-#[cfg(windows)]
-mod texstore;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -54,18 +48,10 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
-mod port_cbv;
-#[cfg(windows)]
-pub mod port_descriptors;
-#[cfg(windows)]
-mod port_journal;
-#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;
 pub mod pipeline;
-#[cfg(windows)]
-mod plaincopy;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
@@ -95,6 +81,8 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+#[cfg(windows)]
+pub mod streamline;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
@@ -127,16 +115,13 @@ pub fn switched(switch: &str) -> Option<bool> {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
-
-/// Frames the title has begun (its frame waits that ended), for logs.
-pub fn frames_begun() -> u64 {
-    frame::current()
-}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
+pub use shadow::title_memory_write_combined;
+#[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_notes_gathered, title_memory_reading,
+    title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_written, writing as kernel_will_write,
 };

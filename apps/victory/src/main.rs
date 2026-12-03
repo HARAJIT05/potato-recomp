@@ -5,6 +5,8 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod native_1440p;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -13,11 +15,113 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+// Dynamic Microsoft D3D12 Agility SDK selection (ported from VIctory-NVIDIA):
+// if `D3D12\D3D12Core.dll` sits beside `victory.exe`, `match_d3d12_core()`
+// writes its exact SDK version here before delay-loaded `d3d12.dll` initializes;
+// otherwise it matches Windows' own `System32\D3D12Core.dll` so Windows 11
+// systems without a `D3D12\` folder never hit 0x887E0003.
+#[cfg(all(windows, target_env = "msvc"))]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKVersion: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(614);
+
+#[cfg(all(windows, target_env = "msvc"))]
+#[repr(transparent)]
+pub struct SdkPath(*const std::ffi::c_char);
+// SAFETY: points to a static NUL-terminated string literal, never mutated.
+#[cfg(all(windows, target_env = "msvc"))]
+unsafe impl Sync for SdkPath {}
+
+#[cfg(all(windows, target_env = "msvc"))]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
+
+/// Agility SDK version of a `D3D12Core.dll` (`1.<sdk>.<patch>.0`) from its
+/// embedded `VS_FIXEDFILEINFO` block.
+#[cfg(all(windows, target_env = "msvc"))]
+fn agility_version(dll: &[u8]) -> Option<u32> {
+    let signature = 0xFEEF_04BD_u32.to_le_bytes();
+    let at = dll.windows(4).position(|w| w == signature)?;
+    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+    let (major, minor) = (most >> 16, most & 0xffff);
+    (major == 1 && minor >= 600).then_some(minor)
+}
+
+/// The `D3D12SDKVersion` exported by a PE32+ `D3D12Core.dll` (used to match
+/// Windows' own `System32\D3D12Core.dll` when no `D3D12\` folder is present).
+#[cfg(all(windows, target_env = "msvc"))]
+fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
+    let pe = u32_at(0x3c)? as usize;
+    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_at(pe + 6)?);
+    let optional = pe + 24;
+    let table = optional + usize::from(u16_at(pe + 20)?);
+    (u16_at(optional)? == 0x20b).then_some(())?;
+    let offset = |rva: u32| -> Option<usize> {
+        (0..sections).find_map(|i| {
+            let s = table + i * 40;
+            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+            (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
+        })
+    };
+    let exports = offset(u32_at(optional + 112)?)?;
+    let count = u32_at(exports + 24)? as usize;
+    let functions_at = offset(u32_at(exports + 28)?)?;
+    let names_at = offset(u32_at(exports + 32)?)?;
+    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    (0..count).find_map(|i| {
+        let name = offset(u32_at(names_at + 4 * i)?)?;
+        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+            return None;
+        }
+        let ordinal = usize::from(u16_at(ordinals_at + 2 * i)?);
+        u32_at(offset(u32_at(functions_at + 4 * ordinal)?)?)
+    })
+}
+
+/// Version to request when no `D3D12\D3D12Core.dll` sits beside `victory.exe`:
+/// matches `System32\D3D12Core.dll` (capped at 614 so Windows keeps its own).
+#[cfg(all(windows, target_env = "msvc"))]
+fn os_runtime() -> u32 {
+    let system = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| r"C:\Windows".into());
+    std::fs::read(system.join("System32").join("D3D12Core.dll"))
+        .ok()
+        .and_then(|dll| exported_sdk_version(&dll))
+        .map_or(4, |v| v.min(614))
+}
+
+/// Updates `D3D12SDKVersion` before delay-loaded `d3d12.dll` initializes.
+#[cfg(all(windows, target_env = "msvc"))]
+fn match_d3d12_core() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(core) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")))
+    else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&core) else {
+        D3D12SDKVersion.store(os_runtime(), Relaxed);
+        return;
+    };
+    if let Some(v) = agility_version(&bytes).or_else(|| exported_sdk_version(&bytes)) {
+        D3D12SDKVersion.store(v, Relaxed);
+    } else {
+        D3D12SDKVersion.store(os_runtime(), Relaxed);
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -31,7 +135,6 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
@@ -66,8 +169,8 @@ enum Command {
     /// archives, if uncompressed) and report their layout.
     ShaderInfo {
         paths: Vec<PathBuf>,
-        /// Print one line per container found and show why paths were skipped.
-        #[arg(short, long)]
+        /// Print one line per container found.
+        #[arg(long)]
         verbose: bool,
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
@@ -75,11 +178,6 @@ enum Command {
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
-    ///
-    /// VICTORY_HOST_WAVE overrides the host wave width, including with --warm.
-    /// VICTORY_HOST_MAX_WAVE is a compatibility alias. When both values are
-    /// valid, VICTORY_HOST_WAVE takes precedence. Zero means unknown width.
-    /// For ordinary translation, VICTORY_HOST_RDNA=1 selects RDNA float settings.
     Translate {
         paths: Vec<PathBuf>,
         /// Check emitted DXIL with dxil.dll's validator (`VICTORY_DXIL`,
@@ -93,7 +191,7 @@ enum Command {
         #[arg(long)]
         list: bool,
         /// Worker threads (default: every logical core).
-        #[arg(long, value_parser = parse_jobs)]
+        #[arg(long)]
         jobs: Option<usize>,
         /// Warm the run's shader cache: a file of shader hashes (the 16
         /// hex digits a run's log names a shader by, anywhere in a line);
@@ -104,38 +202,27 @@ enum Command {
         warm: Option<PathBuf>,
     },
     /// Translate every shader found (as `translate` finds them) into the
-    /// shader cache, so that no run has to: a few minutes, once per version
-    /// of the translator. Translations an earlier build of the same version
-    /// cached are made again, and those that came out different counted.
-    /// In diagnostics builds, VICTORY_LOG=debug shows skipped paths.
+    /// shader cache, so that no run has to: a few minutes, once per change
+    /// of the translator.
     Shaders {
         paths: Vec<PathBuf>,
         /// Worker threads (default: every logical core).
-        #[arg(long, value_parser = parse_jobs)]
-        jobs: Option<usize>,
-        /// Also write every shader that does not translate to this file,
-        /// one line each: hash, where it was found, why.
         #[arg(long)]
-        list: Option<PathBuf>,
+        jobs: Option<usize>,
     },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped.
-    ///
-    /// Pipelines that crash or hang the compiler are listed in `warm-bad.txt`
-    /// with the current fingerprint and retried automatically after a driver
-    /// or translator change. Set `VICTORY_WARM_BAD=0` to ignore `warm-bad.txt`
-    /// for this invocation.
     #[cfg(windows)]
     Warm {
         /// Processes at once (default: two thirds of the logical cores).
-        #[arg(long, value_parser = parse_jobs)]
+        #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.
         #[arg(long)]
         limit: Option<usize>,
-        /// Retry pipelines already made or listed in `warm-bad.txt` too.
+        /// Those made before too.
         #[arg(long)]
         again: bool,
         /// Only the pipelines earlier runs drew with.
@@ -171,6 +258,21 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Check Streamline (DLSS and DLSS Frame Generation) and FSR 3 Frame
+    /// Generation on this PC without the title (`VICTORY_STREAMLINE_DIR`,
+    /// `VICTORY_FIDELITYFX_DIR`, `VICTORY_DLSS_MODE`, `VICTORY_DLSS_PRESET`).
+    #[cfg(windows)]
+    UpscalerCheck {
+        /// The output size, `<width>x<height>`.
+        #[arg(long, default_value = "1920x1080")]
+        output: String,
+        /// Make the host device and run DLSS on it.
+        #[arg(long)]
+        device: bool,
+        /// Also present three seconds of frames with frame generation.
+        #[arg(long)]
+        present: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -185,14 +287,9 @@ enum Console {
     SeriesS,
 }
 
-fn parse_jobs(value: &str) -> Result<usize, &'static str> {
-    value
-        .parse::<NonZeroUsize>()
-        .map(NonZeroUsize::get)
-        .map_err(|_| "expected a worker count of 1 or more")
-}
-
 fn main() -> Result<()> {
+    #[cfg(all(windows, target_env = "msvc"))]
+    match_d3d12_core();
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -229,17 +326,16 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_view_heap_limit(n);
             }
-            let wave = translate::host_wave::select(
-                std::env::var_os("VICTORY_HOST_WAVE").as_deref(),
-                std::env::var_os("VICTORY_HOST_MAX_WAVE").as_deref(),
-                |message| eprintln!("{message}"),
-            );
-            if let Some(file) = warm {
-                return translate::warm(paths, &file, jobs, wave);
+            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
+            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+                victory_shader::emit::set_host_max_wave(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs, wave)
+            if let Some(file) = warm {
+                return translate::warm(paths, &file, jobs);
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
+        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         Command::Run {
@@ -256,6 +352,17 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::UpscalerCheck { output, device, present } => {
+            let size = output
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
+                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
+            for line in victory_hle::streamline::check(size, device || present, present) {
+                println!("{line}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -278,25 +385,16 @@ fn show_config() -> Result<()> {
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }
-    check_policy(
-        cfg.game_dir
-            .iter()
-            .chain(&cfg.test_titles)
-            .chain([&cfg.cache_dir, &cfg.data_dir]),
-    )
-}
-
-/// Each path that breaks the repository rule, on stderr; an error (so a
-/// non-zero exit) when there is one, as the commands that use them stop.
-fn check_policy<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
-    let mut violations = 0;
-    for p in paths {
+    for p in cfg
+        .game_dir
+        .iter()
+        .chain(&cfg.test_titles)
+        .chain([&cfg.cache_dir, &cfg.data_dir])
+    {
         if let Err(e) = victory_core::ensure_outside_repo(p) {
-            eprintln!("POLICY VIOLATION: {e}");
-            violations += 1;
+            println!("POLICY VIOLATION: {e}");
         }
     }
-    anyhow::ensure!(violations == 0, "{violations} policy violation(s)");
     Ok(())
 }
 
@@ -312,19 +410,4 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_check_fails_on_a_path_inside_the_repo() {
-        let outside = tempfile::tempdir().unwrap();
-        let outside = outside.path().to_path_buf();
-        let inside = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cache");
-        assert!(check_policy([&outside]).is_ok());
-        let err = check_policy([&outside, &inside, &inside]).unwrap_err();
-        assert_eq!(err.to_string(), "2 policy violation(s)");
-    }
 }

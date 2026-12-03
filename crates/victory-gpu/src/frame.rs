@@ -11,9 +11,7 @@
 //!
 //! `VICTORY_FRAME_INTERVAL_MS=<ms>` ticks at that interval whatever the
 //! title sets (16.667: 60 a second; 0: no wait at all, every wait ends at
-//! once); unset, the title's interval as before. The loader gives the title
-//! the matching frame rate too (`victory_loader::frame_rate`), as the title
-//! would otherwise keep to its 30 with a limiter of its own.
+//! once); unset, the title's interval as before.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -46,8 +44,8 @@ fn asked() -> Option<Duration> {
     })
 }
 
-/// `16.667` → 16,667 us; 0 → zero; negative, more than a second or not a
-/// number → `None`.
+/// `16.667` -> 16,667 us; 0 -> zero; negative, more than a second or not a
+/// number -> `None`.
 fn parse_ms(spec: &str) -> Option<Duration> {
     let ms = spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))?;
     Some(Duration::from_nanos((ms * 1e6).round() as u64))
@@ -138,7 +136,6 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         first: 0,
     });
     if c.interval.is_zero() {
-        // No wait: every wait ends at once, on a tick of its own.
         let tick = last(kind).load(Ordering::Relaxed) + 1;
         return (tick, Duration::ZERO);
     }
@@ -225,12 +222,11 @@ pub(crate) extern "system" fn wait(
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame
 /// beginnings, logged every 5 s by bands, with the pairs of a short frame
-/// next to a long one (a 16/33 alternation shows as many of them).
+/// next to a long one.
 mod pace {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    /// Upper edges of the bands, in milliseconds (the last band is open).
     const BANDS: [f64; 6] = [12.0, 20.0, 28.0, 38.0, 55.0, 70.0];
 
     struct Stats {

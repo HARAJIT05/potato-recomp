@@ -273,7 +273,9 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     *allocated = Some(arrays.map(|p| p as usize));
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
-    xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    let n_voices = counts[4] as usize;
+    xma.voices = (0..n_voices).map(|_| Mutex::new(None)).collect();
+    xma.enabled = (0..n_voices.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
     S_OK
 }
 
@@ -357,12 +359,15 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// Atomic bitset of enabled voice indices so the pump skips disabled voices in O(enabled).
+    enabled: Vec<std::sync::atomic::AtomicU64>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        enabled: Vec::new(),
     };
 }
 
@@ -439,6 +444,9 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        if let Some(word) = self.enabled.get((index as usize) >> 6) {
+            word.fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
+        }
         drop(slot);
         wake_decoder();
     }
@@ -447,9 +455,14 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let mut guard = lock(&self.voices[index as usize]);
+        let Some(voice) = guard.take() else {
             return;
         };
+        if let Some(word) = self.enabled.get((index as usize) >> 6) {
+            word.fetch_and(!(1u64 << (index & 63)), std::sync::atomic::Ordering::Release);
+        }
+        drop(guard);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -496,12 +509,22 @@ impl Xma {
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
-        for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
-                pump(context, voice);
-                active += 1;
+        for (wi, word_atom) in self.enabled.iter().enumerate() {
+            let mut bits = word_atom.load(std::sync::atomic::Ordering::Acquire);
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                let index = (wi as u32) * 64 + b;
+                let Some(context) = self.context(index) else {
+                    continue;
+                };
+                if context.field(1, 31, 1) == 0 {
+                    continue;
+                }
+                if let Some(voice) = &mut *lock(&self.voices[index as usize]) {
+                    pump(context, voice);
+                    active += 1;
+                }
             }
         }
         let took = start.elapsed();
@@ -517,21 +540,16 @@ fn pump(context: Context, voice: &mut Voice) {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        if xma_refill() {
-            // (codec-d/cool_fox fabb872a, `VICTORY_XMA_REFILL=1`.) A skipped
-            // frame or an input boundary can advance the decoder without
-            // producing samples: only whole blocks are published, but for the
-            // padded tail at the end, and at most 8 empty steps are taken so
-            // a broken looping voice holds neither its lock nor other voices.
-            for _ in 0..8 {
-                if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
-                    break;
-                }
+        // A skipped frame or an input boundary can advance the decoder without
+        // producing samples. Publish only complete blocks, except the final
+        // padded tail. Limit empty steps so a broken looping voice cannot hold
+        // its lock or stall other voices for the whole decoding pass.
+        for _ in 0..8 {
+            if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
+                break;
             }
-            if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
-                return;
-            }
-        } else if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
+        }
+        if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
             return;
         }
         // The write block is the title's too: taken modulo the ring before
@@ -562,29 +580,22 @@ fn pump(context: Context, voice: &mut Voice) {
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
-/// Whether an ended XMA voice goes on when the title gives it input again,
-/// and only whole blocks are published (`VICTORY_XMA_REFILL=0` disables; on by default).
-fn xma_refill() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_none_or(|v| v != "0"))
-}
-
 fn decode(context: Context, voice: &mut Voice) -> bool {
+    let valid = context.field(0, 20, 2);
     if voice.ended {
-        // (`VICTORY_XMA_REFILL=1`: the title can refill either input while
-        // the context stays enabled; the voice goes on once a valid buffer is
-        // there, its decoder's overlap reset by the flush at its end.)
-        if !xma_refill() || context.field(0, 20, 2) == 0 {
+        // The title can refill either input while the context stays enabled.
+        // Flush the previous tail once and leave the ring idle until a valid
+        // buffer is published. The decoder resets its overlap when flushed.
+        if valid == 0 {
             return false;
         }
         voice.ended = false;
         if context.field(2, 26, 5) == INPUT_INVALID {
-            context.set_field(2, 26, 5, 0);
+            context.set_field(2, 26, 6, 0);
         }
     }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
-    let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
